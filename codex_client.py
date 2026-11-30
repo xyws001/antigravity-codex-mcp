@@ -9,6 +9,7 @@ from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 import glob
 import hashlib
+from itertools import chain
 import json
 import math
 import ntpath
@@ -33,6 +34,7 @@ _WINDOWS_APPX_RE = re.compile(
     re.IGNORECASE,
 )
 _VERSION_RE = re.compile(r"(\d+(?:\.\d+)+)")
+_CODEX_NOT_FOUND = "Unable to locate Codex. Set CODEX_BIN or install OpenAI Codex."
 _ITEM_LABELS = {
     "commandExecution": "command execution",
     "fileChange": "file changes",
@@ -89,34 +91,21 @@ def _extract_windowsapps_root_from_config(config_path: Path) -> str | None:
     return ntpath.normpath(match.group(1))
 
 
-def find_codex_exe(
+def _iter_codex_exe_candidates(
     explicit_path: str | None = None,
     *,
     config_path: Path | None = None,
     appx_location_fn: Any = _query_appx_install_location,
-) -> str:
-    """Resolve the best available local Codex binary."""
-    candidates: list[str] = []
-
+) -> Iterator[str]:
+    """Yield candidate paths in discovery order."""
     if explicit_path:
-        candidates.append(explicit_path)
+        yield explicit_path
 
     env_bin = os.environ.get("CODEX_BIN", "").strip()
     if env_bin:
-        candidates.append(env_bin)
+        yield env_bin
 
     if sys.platform == "win32":
-        cfg_file = config_path or (Path.home() / ".codex" / "config.toml")
-        cfg_root = _extract_windowsapps_root_from_config(cfg_file)
-        if cfg_root:
-            candidates.append(str(Path(cfg_root) / "app" / "resources" / "codex.exe"))
-
-        appx_root = appx_location_fn()
-        if appx_root:
-            candidates.append(str(Path(appx_root) / "app" / "resources" / "codex.exe"))
-
-        glob_hits = glob.glob(r"C:\Program Files\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe")
-        candidates.extend(sorted(glob_hits, key=_parse_version_tuple, reverse=True))
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
             bin_dir = Path(local_app_data) / "OpenAI" / "Codex" / "bin"
@@ -126,28 +115,49 @@ def find_codex_exe(
                     with suppress(OSError):
                         host = exe.with_name("codex-code-mode-host.exe")
                         bundles.append((host.is_file(), exe.stat().st_mtime_ns, str(exe)))
-            candidates.extend(path for _, _, path in sorted(bundles, reverse=True))
-        candidates.append(str(Path.home() / ".codex" / ".sandbox-bin" / "codex.exe"))
+            yield from (path for _, _, path in sorted(bundles, reverse=True))
+
+        cfg_file = config_path or (Path.home() / ".codex" / "config.toml")
+        cfg_root = _extract_windowsapps_root_from_config(cfg_file)
+        if cfg_root:
+            yield str(Path(cfg_root) / "app" / "resources" / "codex.exe")
+
+        appx_root = appx_location_fn()
+        if appx_root:
+            yield str(Path(appx_root) / "app" / "resources" / "codex.exe")
+
+        glob_hits = glob.glob(r"C:\Program Files\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe")
+        yield from sorted(glob_hits, key=_parse_version_tuple, reverse=True)
+        yield str(Path.home() / ".codex" / ".sandbox-bin" / "codex.exe")
 
     which_bin = shutil.which("codex")
     if which_bin:
-        candidates.append(which_bin)
+        yield which_bin
     if sys.platform == "darwin":
-        candidates.extend((
+        yield from (
             "/Applications/Codex.app/Contents/Resources/codex",
             "/opt/homebrew/bin/codex",
             "/usr/local/bin/codex",
-        ))
+        )
     elif sys.platform.startswith("linux"):
-        candidates.extend((str(Path.home() / ".local" / "bin" / "codex"), "/usr/local/bin/codex"))
+        yield str(Path.home() / ".local" / "bin" / "codex")
+        yield "/usr/local/bin/codex"
 
-    for candidate in candidates:
-        if candidate and os.path.isfile(candidate):
+
+def find_codex_exe(
+    explicit_path: str | None = None,
+    *,
+    config_path: Path | None = None,
+    appx_location_fn: Any = _query_appx_install_location,
+) -> str:
+    """Resolve the best available local Codex binary."""
+    for candidate in _iter_codex_exe_candidates(
+        explicit_path, config_path=config_path, appx_location_fn=appx_location_fn,
+    ):
+        if os.path.isfile(candidate):
             return os.path.normpath(candidate)
 
-    raise FileNotFoundError(
-        "Unable to locate Codex. Set CODEX_BIN or install OpenAI Codex."
-    )
+    raise FileNotFoundError(_CODEX_NOT_FOUND)
 
 
 def read_codex_defaults(codex_home: Path | None = None) -> dict[str, Any]:
@@ -838,20 +848,42 @@ class CodexAppServerClient:
             self._stderr_tail = deque(maxlen=60)
         self._user_agent = None
         self._account = {}
-        exe = self.codex_exe
         env = self._build_env()
         try:
-            proc = subprocess.Popen(
-                [exe, "app-server", "--stdio"],
-                cwd=str(Path.home()),
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            with self._discovery_lock:
+                cached = (self._resolved_exe,) if self._resolved_exe else ()
+                candidates = chain(cached, _iter_codex_exe_candidates(self._explicit_exe))
+                attempted: set[str] = set()
+                launch_error: OSError = FileNotFoundError(_CODEX_NOT_FOUND)
+                for candidate in candidates:
+                    exe = os.path.normpath(candidate)
+                    path_key = _normalize_path(exe)
+                    if path_key in attempted or not os.path.isfile(exe):
+                        continue
+                    attempted.add(path_key)
+                    try:
+                        proc = subprocess.Popen(
+                            [exe, "app-server", "--stdio"],
+                            cwd=str(Path.home()),
+                            env=env,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                        )
+                    except (PermissionError, FileNotFoundError) as exc:
+                        if self._explicit_exe:
+                            raise
+                        self._resolved_exe = None
+                        launch_error = exc
+                        continue
+                    self._resolved_exe = exe
+                    break
+                else:
+                    self._resolved_exe = None
+                    raise launch_error
         except OSError as exc:
             raise self._app_server_error(f"Could not start Codex app-server: {exc}") from exc
         with self._state_lock:

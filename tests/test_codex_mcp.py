@@ -73,7 +73,7 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
             )
 
             with (
-                mock.patch.dict(os.environ, {"CODEX_BIN": ""}),
+                mock.patch.dict(os.environ, {"CODEX_BIN": "", "LOCALAPPDATA": tmp}),
                 mock.patch("codex_client.sys.platform", "win32"),
                 mock.patch("codex_client.os.path.isfile",
                            side_effect=lambda p: os.path.normpath(p) in {expected_exe, str(cfg_file)}),
@@ -125,6 +125,31 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
               mock.patch.object(codex_client.glob, "glob", return_value=[])):
             resolved = codex_client.find_codex_exe(appx_location_fn=lambda: None)
         self.assertEqual(Path(resolved), bundles / "preferred" / "codex.exe")
+
+    def test_windows_local_bundle_precedes_windowsapps_sources(self) -> None:
+        local = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        bundle = local / "OpenAI" / "Codex" / "bin" / "current" / "codex.exe"
+        config_root = local / "WindowsApps" / "OpenAI.Codex_config"
+        appx_root = local / "WindowsApps" / "OpenAI.Codex_appx"
+        glob_root = local / "WindowsApps" / "OpenAI.Codex_glob"
+        glob_exe = glob_root / "app" / "resources" / "codex.exe"
+        for exe in (bundle, glob_exe, *(root / "app" / "resources" / "codex.exe"
+                                         for root in (config_root, appx_root))):
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+        bundle.with_name("codex-code-mode-host.exe").touch()
+        appx_location = mock.Mock(return_value=str(appx_root))
+
+        with (
+            mock.patch.dict(os.environ, {"CODEX_BIN": "", "LOCALAPPDATA": str(local)}),
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(codex_client, "_extract_windowsapps_root_from_config", return_value=str(config_root)),
+            mock.patch.object(codex_client.glob, "glob", return_value=[str(glob_exe)]),
+        ):
+            resolved = codex_client.find_codex_exe(appx_location_fn=appx_location)
+
+        self.assertEqual(resolved, str(bundle))
+        appx_location.assert_not_called()
 
     def test_read_codex_defaults_parses_toml_and_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -727,6 +752,38 @@ class TestAppServerClient(unittest.TestCase):
         self.assertTrue(all(str(i) in self.client._jobs for i in range(0, 204, 5)))
         self.assertTrue(all(str(i) not in self.client._jobs for i in (1, 2, 3, 4)))
         self.client._jobs.clear()
+
+    def test_start_retries_distinct_existing_candidates_after_launch_error(self) -> None:
+        folder = Path(self.tmp)
+        first, fallback = folder / "first.exe", folder / "fallback.exe"
+        first.touch()
+        fallback.touch()
+        duplicate = os.path.join(self.tmp, ".", first.name)
+        candidates = [str(first), duplicate, str(folder / "missing.exe"), str(fallback)]
+        proc = mock.Mock()
+        proc.poll.return_value = 0
+        self.client._explicit_exe = None
+
+        for error, cached in ((PermissionError("Access is denied"), None),
+                              (FileNotFoundError("Old bundle was removed"), str(first))):
+            with self.subTest(error=type(error).__name__):
+                self.client._resolved_exe = cached
+                with (
+                    mock.patch.object(codex_client, "_iter_codex_exe_candidates", return_value=iter(candidates)),
+                    mock.patch.object(subprocess, "Popen", side_effect=[error, proc]) as popen,
+                    mock.patch.object(self.client, "_read_stderr"),
+                    mock.patch.object(self.client, "_reader_loop"),
+                    mock.patch.object(self.client, "_request", return_value={"account": {"type": "chatgpt"}}),
+                    mock.patch.object(self.client, "_send_json"),
+                ):
+                    self.client.ensure_started()
+
+                self.assertEqual([call.args[0] for call in popen.call_args_list], [
+                    [str(first), "app-server", "--stdio"],
+                    [str(fallback), "app-server", "--stdio"],
+                ])
+                self.assertIs(self.client._proc, proc)
+                self.assertEqual(self.client._resolved_exe, str(fallback))
 
     def test_failed_start_reports_last_60_stderr_lines_and_clears_stale_threads(self) -> None:
         popen = subprocess.Popen
