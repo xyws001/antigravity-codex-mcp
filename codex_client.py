@@ -5,12 +5,13 @@ from __future__ import annotations
 import atexit
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 import glob
 import hashlib
 import json
 import math
+import ntpath
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -61,6 +62,7 @@ def _query_appx_install_location() -> str | None:
                 "-Command",
                 "(Get-AppxPackage OpenAI.Codex).InstallLocation",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5,
@@ -84,7 +86,7 @@ def _extract_windowsapps_root_from_config(config_path: Path) -> str | None:
     match = _WINDOWS_APPX_RE.search(raw)
     if not match:
         return None
-    return os.path.normpath(match.group(1))
+    return ntpath.normpath(match.group(1))
 
 
 def find_codex_exe(
@@ -115,6 +117,16 @@ def find_codex_exe(
 
         glob_hits = glob.glob(r"C:\Program Files\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe")
         candidates.extend(sorted(glob_hits, key=_parse_version_tuple, reverse=True))
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            bin_dir = Path(local_app_data) / "OpenAI" / "Codex" / "bin"
+            bundles = []
+            with suppress(OSError):
+                for exe in bin_dir.glob("*/codex.exe"):
+                    with suppress(OSError):
+                        host = exe.with_name("codex-code-mode-host.exe")
+                        bundles.append((host.is_file(), exe.stat().st_mtime_ns, str(exe)))
+            candidates.extend(path for _, _, path in sorted(bundles, reverse=True))
         candidates.append(str(Path.home() / ".codex" / ".sandbox-bin" / "codex.exe"))
 
     which_bin = shutil.which("codex")
@@ -190,6 +202,7 @@ def _run_git(cwd: str, args: list[str], timeout_sec: float = 10.0) -> subprocess
     try:
         return subprocess.run(
             ["git", "-C", cwd, *args],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -229,6 +242,27 @@ def _file_fingerprint(path: Path) -> _FileFingerprint | None:
 def _git_root(cwd: str) -> str | None:
     probe = _run_git(cwd, ["rev-parse", "--show-toplevel"])
     return probe.stdout.rstrip("\n") if probe and probe.returncode == 0 else None
+
+
+def _normalize_sandbox(value: Any) -> str | None:
+    if isinstance(value, dict):
+        value = value.get("type")
+    if not isinstance(value, str) or not value:
+        return None
+    return {
+        "readOnly": "read-only",
+        "readonly": "read-only",
+        "workspaceWrite": "workspace-write",
+        "dangerFullAccess": "danger-full-access",
+    }.get(value, value)
+
+
+def _normalize_path(path: str) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _workspace_key(cwd: str) -> str:
+    return _normalize_path(_git_root(cwd) or cwd)
 
 
 def get_git_status_map(cwd: str) -> _GitStatusMap | None:
@@ -316,6 +350,16 @@ class TelemetryStore:
         self.path = path or (Path(env_path) if env_path else (Path.home() / ".gemini" / "config" / "codex-mcp-telemetry.jsonl"))
         self._lock = threading.Lock()
         self._active: dict[str, dict[str, Any]] = {}
+        self._enabled = os.getenv("CODEX_TELEMETRY_ENABLED", "").strip().lower() not in {"0", "false", "off"}
+        self._redact = os.getenv("CODEX_TELEMETRY_REDACT", "").strip().lower() in {"1", "true", "on"}
+
+    def _redact_fields(self, fields: dict[str, Any]) -> None:
+        if self._redact:
+            for key in ("prompt_preview", "summary_preview", "diff_stat", "error", "cwd", "progress_note"):
+                if fields.get(key):
+                    fields[key] = "[redacted]"
+            if "changed_files" in fields:
+                fields["changed_files"] = []
 
     def start_call(
         self,
@@ -348,6 +392,7 @@ class TelemetryStore:
             "steps": [],
         }
         with self._lock:
+            self._redact_fields(entry)
             self._active[call_id] = entry
         return call_id
 
@@ -356,6 +401,7 @@ class TelemetryStore:
             entry = self._active.get(call_id)
             if not entry:
                 return
+            self._redact_fields(fields)
             for k, v in fields.items():
                 if v is not None:
                     entry[k] = v
@@ -366,6 +412,8 @@ class TelemetryStore:
             if entry is None:
                 return
             steps: list[dict[str, str]] = entry["steps"]
+            if self._redact and label:
+                label = "[redacted]"
             steps.append({"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "label": label})
             del steps[:-12]
             entry["progress_note"] = label
@@ -410,18 +458,30 @@ class TelemetryStore:
                 "diff_stat": (diff_stat or "")[:1500],
                 "error": error,
             }
-            self._append_record_locked(record)
+            self._redact_fields(record)
+            if self._enabled:
+                self._append_record_locked(record)
         return record
 
     def _append_record_locked(self, record: dict[str, Any]) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
+            fd = os.open(self.path, os.O_APPEND | os.O_WRONLY | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                if os.name != "nt":
+                    with suppress(OSError):
+                        os.fchmod(fd, 0o600)
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
             lines = self.path.read_text(encoding="utf-8", errors="ignore").splitlines()
             if len(lines) > self.TRIM_THRESHOLD:
                 trimmed = lines[-self.MAX_RECORDS :]
-                self.path.write_text("\n".join(trimmed) + "\n", encoding="utf-8")
+                tmp = tempfile.NamedTemporaryFile(dir=self.path.parent, mode="w", encoding="utf-8", delete=False)
+                try:
+                    with tmp:
+                        tmp.write("\n".join(trimmed) + "\n")
+                    os.replace(tmp.name, self.path)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -437,6 +497,7 @@ class TelemetryStore:
                 try:
                     item = json.loads(line)
                     if isinstance(item, dict):
+                        self._redact_fields(item)
                         records.append(item)
                 except ValueError:
                     continue
@@ -573,6 +634,26 @@ class _PendingRequest:
         self.response: dict[str, Any] | None = None
 
 
+class TaskCancelledError(RuntimeError):
+    """The caller cancelled the task."""
+
+
+def _check_cancelled(event: threading.Event | None) -> None:
+    if event is not None and event.is_set():
+        raise TaskCancelledError("Task cancelled.")
+
+
+class _UseThreadCwd(Exception):
+    """Retry an implicit-cwd follow-up under the resumed workspace's lock."""
+
+
+class _TurnLock:
+    def __init__(self) -> None:
+        self.readers = 0
+        self.writer = False
+        self.waiting_writers = 0
+
+
 class CodexAppServerClient:
     """Thread-safe persistent wrapper around `codex app-server --stdio`."""
 
@@ -583,15 +664,23 @@ class CodexAppServerClient:
         self._lifecycle_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._lock_changed = threading.Condition(self._state_lock)
+        self._discovery_lock = threading.Lock()
+        self._stopping = False
         self._next_id = 1
         self._pending: dict[int, _PendingRequest] = {}
         self._thread_queues: dict[str, Queue[dict[str, Any] | None]] = {}
         self._threads: dict[str, dict[str, Any]] = {}
-        self._thread_locks: dict[str, threading.Lock] = {}
+        self._thread_locks: dict[str, _TurnLock] = {}
         self._thread_lock_users: dict[str, int] = {}
+        self._workspace_locks: dict[str, _TurnLock] = {}
+        self._workspace_lock_users: dict[str, int] = {}
+        self._cancel_queues: dict[threading.Event, Queue] = {}
+        self._interrupting: set[threading.Event] = set()
         self._stderr_tail: deque[str] = deque(maxlen=60)
         self._stderr_thread: threading.Thread | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._workers: set[threading.Thread] = set()
         self._user_agent: str | None = None
         self._account: dict[str, Any] = {}
         self._ask_cwd: str | None = None
@@ -600,15 +689,18 @@ class CodexAppServerClient:
 
     @property
     def codex_exe(self) -> str:
-        if not self._resolved_exe or not os.path.isfile(self._resolved_exe):
-            self._resolved_exe = find_codex_exe(self._explicit_exe)
-        return self._resolved_exe
+        with self._discovery_lock:
+            if not self._resolved_exe or not os.path.isfile(self._resolved_exe):
+                self._resolved_exe = find_codex_exe(self._explicit_exe)
+            return self._resolved_exe
 
     def _get_ask_cwd(self) -> str:
-        if self._ask_cwd and os.path.isdir(self._ask_cwd):
+        with self._state_lock:
+            if self._stopping:
+                raise TaskCancelledError("Client is shutting down.")
+            if not self._ask_cwd or not os.path.isdir(self._ask_cwd):
+                self._ask_cwd = tempfile.mkdtemp(prefix="codex-mcp-ask-")
             return self._ask_cwd
-        self._ask_cwd = tempfile.mkdtemp(prefix="codex-mcp-ask-")
-        return self._ask_cwd
 
     def _build_env(self) -> dict[str, str]:
         allow_api_key = os.environ.get("CODEX_ALLOW_API_KEY", "").strip() in {"1", "true", "TRUE"}
@@ -623,7 +715,8 @@ class CodexAppServerClient:
     def _send_json(self, payload: dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=True)
         with self._write_lock:
-            proc = self._proc
+            with self._state_lock:
+                proc = self._proc
             if proc is None or proc.stdin is None or proc.poll() is not None:
                 raise self._app_server_error("Codex app-server process is not running.")
             try:
@@ -650,8 +743,9 @@ class CodexAppServerClient:
         try:
             assert proc.stdout is not None
             for raw_line in proc.stdout:
-                if self._proc is not proc:
-                    break
+                with self._state_lock:
+                    if self._proc is not proc:
+                        break
                 raw_line = raw_line.strip()
                 if not raw_line:
                     continue
@@ -705,6 +799,8 @@ class CodexAppServerClient:
 
     def _request(self, method: str, params: dict[str, Any], timeout_sec: float = 30.0) -> dict[str, Any]:
         with self._state_lock:
+            if self._stopping:
+                raise TaskCancelledError("Client is shutting down.")
             req_id = self._next_id
             self._next_id += 1
             pending = _PendingRequest()
@@ -727,14 +823,17 @@ class CodexAppServerClient:
 
     def ensure_started(self) -> None:
         with self._lifecycle_lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return
+            with self._state_lock:
+                if self._stopping:
+                    raise TaskCancelledError("Client is shutting down.")
+                if self._proc is not None and self._proc.poll() is None:
+                    return
             self._start_locked()
 
     def _start_locked(self) -> None:
         self._terminate_proc_locked()
         with self._state_lock:
-            self._clear_threads_locked()
+            self._threads.clear()
             self._thread_queues.clear()
             self._stderr_tail = deque(maxlen=60)
         self._user_agent = None
@@ -755,7 +854,8 @@ class CodexAppServerClient:
             )
         except OSError as exc:
             raise self._app_server_error(f"Could not start Codex app-server: {exc}") from exc
-        self._proc = proc
+        with self._state_lock:
+            self._proc = proc
         stderr_thread = threading.Thread(target=self._read_stderr, args=(proc, self._stderr_tail), daemon=True)
         self._stderr_thread = stderr_thread
         stderr_thread.start()
@@ -805,21 +905,34 @@ class CodexAppServerClient:
                 self._stderr_thread = None
             with self._state_lock:
                 self._notify_disconnected_locked()
-            for stream in (proc.stdin, proc.stdout):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+            with self._write_lock:
+                if proc.stdin is not None:
+                    with suppress(OSError):
+                        proc.stdin.close()
+            if proc.stdout is not None:
+                with suppress(OSError):
+                    proc.stdout.close()
 
     def shutdown(self) -> None:
+        with self._state_lock:
+            self._stopping = True
+            workers = list(self._workers)
+            for pending in self._pending.values():
+                pending.event.set()
+            for job in self._jobs.values():
+                if job["status"] == "running":
+                    self._cancel_job_locked(job)
         with self._lifecycle_lock:
             self._terminate_proc_locked()
             with self._state_lock:
-                self._clear_threads_locked()
-        if self._ask_cwd and os.path.isdir(self._ask_cwd):
-            shutil.rmtree(self._ask_cwd, ignore_errors=True)
-            self._ask_cwd = None
+                self._threads.clear()
+                ask_cwd, self._ask_cwd = self._ask_cwd, None
+        if ask_cwd:
+            shutil.rmtree(ask_cwd, ignore_errors=True)
+        deadline = time.monotonic() + 2
+        for worker in workers:
+            if worker is not threading.current_thread():
+                worker.join(timeout=max(0, deadline - time.monotonic()))
 
     def list_models(self) -> dict[str, Any]:
         self.ensure_started()
@@ -913,31 +1026,57 @@ class CodexAppServerClient:
         return report
 
     @contextmanager
-    def _thread_turn_lock(self, thread_id: str | None) -> Iterator[None]:
-        if not thread_id:
-            yield
-            return
-        with self._state_lock:
-            lock = self._thread_locks.get(thread_id)
-            if lock is None:
-                lock = self._thread_locks[thread_id] = threading.Lock()
-            self._thread_lock_users[thread_id] = self._thread_lock_users.get(thread_id, 0) + 1
+    def _keyed_lock(self, locks: dict[str, _TurnLock], users: dict[str, int], key: str,
+                    write: bool, cancel_event: threading.Event | None) -> Iterator[None]:
+        with self._lock_changed:
+            _check_cancelled(cancel_event)
+            lock = locks.setdefault(key, _TurnLock())
+            users[key] = users.get(key, 0) + 1
+            if write:
+                lock.waiting_writers += 1
+        acquired = False
         try:
-            with lock:
-                yield
+            with self._lock_changed:
+                while lock.writer or (lock.readers if write else lock.waiting_writers):
+                    _check_cancelled(cancel_event)
+                    self._lock_changed.wait(0.25 if cancel_event is not None else None)
+                _check_cancelled(cancel_event)
+                if write:
+                    lock.writer = True
+                    lock.waiting_writers -= 1
+                else:
+                    lock.readers += 1
+                acquired = True
+            yield
         finally:
-            with self._state_lock:
-                self._thread_lock_users[thread_id] -= 1
-                if not self._thread_lock_users[thread_id]:
-                    del self._thread_lock_users[thread_id]
-                    if thread_id not in self._threads:
-                        self._thread_locks.pop(thread_id, None)
+            with self._lock_changed:
+                if write:
+                    if acquired:
+                        lock.writer = False
+                    else:
+                        lock.waiting_writers -= 1
+                elif acquired:
+                    lock.readers -= 1
+                users[key] -= 1
+                if not users[key]:
+                    del users[key], locks[key]
+                self._lock_changed.notify_all()
 
-    def _clear_threads_locked(self) -> None:
-        self._threads.clear()
-        # Keep a single lock shared by any running turn and its queued follow-ups.
-        for thread_id in self._thread_locks.keys() - self._thread_lock_users.keys():
-            del self._thread_locks[thread_id]
+    @contextmanager
+    def _workspace_lock(self, cwd: str, write: bool, cancel_event: threading.Event | None = None) -> Iterator[None]:
+        _check_cancelled(cancel_event)
+        with self._keyed_lock(self._workspace_locks, self._workspace_lock_users, _workspace_key(cwd),
+                              write, cancel_event):
+            yield
+
+    @contextmanager
+    def _thread_turn_lock(self, thread_id: str | None, cancel_event: threading.Event | None = None) -> Iterator[None]:
+        _check_cancelled(cancel_event)
+        if thread_id:
+            with self._keyed_lock(self._thread_locks, self._thread_lock_users, thread_id, True, cancel_event):
+                yield
+        else:
+            yield
 
     def _start_or_resume_thread(
         self,
@@ -947,21 +1086,36 @@ class CodexAppServerClient:
         model: str | None,
         reasoning_effort: str | None,
         thread_id: str | None,
+        cwd_explicit: bool = True,
     ) -> tuple[str, dict[str, Any]]:
+        sandbox = _normalize_sandbox(sandbox)
+        if sandbox not in {"read-only", "workspace-write"}:
+            raise ValueError("Unsupported sandbox.")
         if thread_id:
             with self._state_lock:
                 tracked = self._threads.get(thread_id)
-            if tracked is not None:
-                return thread_id, dict(tracked)
+                if tracked is not None:
+                    if _normalize_sandbox(tracked.get("sandbox")) != sandbox:
+                        raise ValueError("Tracked thread sandbox does not match the requested sandbox.")
+                    if cwd_explicit and tracked.get("cwd") and _normalize_path(tracked["cwd"]) != _normalize_path(cwd):
+                        raise ValueError("Tracked thread cwd does not match the requested cwd.")
+                    return thread_id, dict(tracked)
             try:
                 resumed = self._request("thread/resume", {"threadId": thread_id}, timeout_sec=15.0)
+                if _normalize_sandbox(resumed.get("sandbox")) != sandbox:
+                    raise ValueError("Resumed thread sandbox does not match the requested sandbox.")
+                resumed_cwd = resumed.get("cwd")
+                if resumed_cwd is not None and not isinstance(resumed_cwd, str):
+                    raise ValueError("Invalid resumed thread cwd.")
+                if cwd_explicit and (not resumed_cwd or _normalize_path(resumed_cwd) != _normalize_path(cwd)):
+                    raise ValueError("Resumed thread cwd does not match the requested cwd.")
                 meta = {
                     "thread_id": thread_id,
                     "model": resumed.get("model"),
                     "reasoning_effort": resumed.get("reasoningEffort"),
                     "model_provider": resumed.get("modelProvider"),
-                    "sandbox": (resumed.get("sandbox") or {}).get("type") or sandbox,
-                    "cwd": resumed.get("cwd") or cwd,
+                    "sandbox": sandbox,
+                    "cwd": resumed_cwd or cwd,
                     "created_at": time.time(),
                     "last_used": time.time(),
                     "turn_count": 0,
@@ -989,21 +1143,23 @@ class CodexAppServerClient:
         new_tid = (started.get("thread") or {}).get("id")
         if not new_tid:
             raise RuntimeError("Codex thread/start did not return a thread id.")
+        if "sandbox" in started and _normalize_sandbox(started["sandbox"]) != sandbox:
+            raise RuntimeError("Started thread sandbox does not match the requested sandbox.")
+        if started.get("cwd") and _normalize_path(started["cwd"]) != _normalize_path(cwd):
+            raise RuntimeError("Started thread cwd does not match the requested cwd.")
 
         meta = {
             "thread_id": new_tid,
             "model": started.get("model"),
             "reasoning_effort": started.get("reasoningEffort"),
             "model_provider": started.get("modelProvider"),
-            "sandbox": (started.get("sandbox") or {}).get("type") or sandbox,
+            "sandbox": sandbox,
             "cwd": started.get("cwd") or cwd,
             "created_at": time.time(),
             "last_used": time.time(),
             "turn_count": 0,
         }
-        with self._state_lock:
-            self._threads[new_tid] = meta
-        return new_tid, dict(meta)
+        return new_tid, meta
 
     def _execute_turn(
         self,
@@ -1017,11 +1173,15 @@ class CodexAppServerClient:
         timeout_sec: float = 180.0,
         progress_cb: Any = None,
         milestone_cb: Any = None,
+        cwd_explicit: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
 
+        _check_cancelled(cancel_event)
         self.ensure_started()
+        _check_cancelled(cancel_event)
         t0 = time.monotonic()
         tid, meta = self._start_or_resume_thread(
             cwd=cwd,
@@ -1029,10 +1189,17 @@ class CodexAppServerClient:
             model=model,
             reasoning_effort=reasoning_effort,
             thread_id=thread_id,
+            cwd_explicit=cwd_explicit,
         )
-
-        with self._thread_turn_lock(tid if not thread_id else None):
-            return self._run_turn(tid, meta, prompt, cwd, sandbox, model, reasoning_effort, timeout_sec, t0, progress_cb, milestone_cb)
+        _check_cancelled(cancel_event)
+        if not cwd_explicit and meta.get("cwd") and _normalize_path(meta["cwd"]) != _normalize_path(cwd):
+            raise _UseThreadCwd(meta["cwd"])
+        with self._thread_turn_lock(tid if not thread_id else None, cancel_event):
+            if not thread_id:
+                with self._state_lock:
+                    self._threads[tid] = meta
+            return self._run_turn(tid, meta, prompt, meta.get("cwd") or cwd, sandbox, model, reasoning_effort,
+                                  timeout_sec, t0, progress_cb, milestone_cb, cancel_event)
 
     def _run_turn(
         self,
@@ -1047,6 +1214,7 @@ class CodexAppServerClient:
         t0: float,
         progress_cb: Any,
         milestone_cb: Any,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         effective_model = model or meta.get("model")
         effective_effort = reasoning_effort or meta.get("reasoning_effort")
@@ -1054,9 +1222,12 @@ class CodexAppServerClient:
         event_queue: Queue[dict[str, Any] | None] = Queue()
         with self._state_lock:
             self._thread_queues[tid] = event_queue
+            if cancel_event is not None:
+                self._cancel_queues[cancel_event] = event_queue
             stderr_tail = self._stderr_tail
 
         turn_id: str | None = None
+        turn_completed = False
         token_usage: dict[str, int] | None = None
         try:
             if progress_cb:
@@ -1070,8 +1241,10 @@ class CodexAppServerClient:
             if reasoning_effort:
                 turn_params["effort"] = reasoning_effort
 
+            _check_cancelled(cancel_event)
             turn_res = self._request("turn/start", turn_params, timeout_sec=20.0)
             turn_id = (turn_res.get("turn") or {}).get("id")
+            _check_cancelled(cancel_event)
             if progress_cb:
                 progress_cb(tid, turn_id, effective_model, effective_effort, "inProgress", "running")
 
@@ -1080,15 +1253,15 @@ class CodexAppServerClient:
             deadline = time.monotonic() + max(10.0, float(timeout_sec))
 
             while True:
+                _check_cancelled(cancel_event)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self._try_interrupt(tid, turn_id)
+                    self._interrupt_and_drain(tid, turn_id, event_queue, cancel_event)
                     raise RuntimeError(f"Codex turn timed out after {timeout_sec:.0f}s.")
                 try:
-                    event = event_queue.get(timeout=remaining)
+                    event = event_queue.get(timeout=min(remaining, 0.25))
                 except Empty:
-                    self._try_interrupt(tid, turn_id)
-                    raise RuntimeError(f"Codex turn timed out after {timeout_sec:.0f}s.") from None
+                    continue
 
                 if event is None:
                     raise self._app_server_error("Codex app-server connection closed during turn.", stderr_tail)
@@ -1126,6 +1299,9 @@ class CodexAppServerClient:
                     turn = params.get("turn") or {}
                     if turn_id and turn.get("id") and turn.get("id") != turn_id:
                         continue
+                    # Completion has already been drained, including an interrupted turn.
+                    turn_completed = True
+                    _check_cancelled(cancel_event)
                     status = turn.get("status")
                     if status != "completed":
                         err = turn.get("error") or status
@@ -1154,10 +1330,52 @@ class CodexAppServerClient:
                         "token_usage": token_usage,
                         "text": output_text,
                     }
+        except TaskCancelledError:
+            if turn_id and not turn_completed:
+                self._interrupt_and_drain(tid, turn_id, event_queue, cancel_event)
+            raise
         finally:
             with self._state_lock:
+                if cancel_event is not None:
+                    self._cancel_queues.pop(cancel_event, None)
+                    self._interrupting.discard(cancel_event)
                 if self._thread_queues.get(tid) is event_queue:
                     self._thread_queues.pop(tid)
+
+    def _interrupt_and_drain(self, tid: str, turn_id: str | None, events: Queue,
+                             cancel_event: threading.Event | None) -> None:
+        if not turn_id:
+            return
+        with self._state_lock:
+            send = cancel_event not in self._interrupting
+            if cancel_event is not None:
+                self._interrupting.add(cancel_event)
+        if send:
+            self._try_interrupt(tid, turn_id)
+        deadline = time.monotonic() + 2
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                event = events.get(timeout=remaining)
+            except Empty:
+                break
+            if event is None:
+                break
+            params = event.get("params") or {}
+            if event.get("method") == "turn/completed":
+                completed_id = (params.get("turn") or {}).get("id") or params.get("turnId")
+                if completed_id in (None, turn_id):
+                    break
+
+    def _wake_cancelled_locked(self, event: threading.Event) -> None:
+        event.set()
+        queue = self._cancel_queues.get(event)
+        if queue is not None:
+            queue.put({"method": "__internal__/cancel_wakeup"})
+        self._lock_changed.notify_all()
+
+    def cancel_active_turn(self, cancel_event: threading.Event) -> None:
+        with self._state_lock:
+            self._wake_cancelled_locked(cancel_event)
 
     def _try_interrupt(self, thread_id: str, turn_id: str | None) -> None:
         if not turn_id:
@@ -1176,8 +1394,14 @@ class CodexAppServerClient:
         thread_id: str | None = None,
         cwd: str | None = None,
         timeout_sec: float = 180.0,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        target_cwd = cwd or self._get_ask_cwd()
+        target_cwd = cwd
+        if target_cwd is None and thread_id:
+            with self._state_lock:
+                target_cwd = self._threads.get(thread_id, {}).get("cwd")
+        if target_cwd is None:
+            target_cwd = self._get_ask_cwd()
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool="codex_ask",
@@ -1194,18 +1418,21 @@ class CodexAppServerClient:
             self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
 
         try:
-            with self._thread_turn_lock(thread_id):
-                res = self._execute_turn(
-                    prompt=prompt,
-                    cwd=target_cwd,
-                    sandbox="read-only",
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    thread_id=thread_id,
-                    timeout_sec=timeout_sec,
-                    progress_cb=_on_progress,
-                    milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
-                )
+            while True:
+                try:
+                    with (self._workspace_lock(target_cwd, False, cancel_event),
+                          self._thread_turn_lock(thread_id, cancel_event)):
+                        res = self._execute_turn(
+                            prompt=prompt, cwd=target_cwd, sandbox="read-only", model=model,
+                            reasoning_effort=reasoning_effort, thread_id=thread_id, timeout_sec=timeout_sec,
+                            cwd_explicit=cwd is not None, cancel_event=cancel_event, progress_cb=_on_progress,
+                            milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
+                        )
+                    break
+                except _UseThreadCwd as redirect:
+                    target_cwd = redirect.args[0]
+                    self.telemetry.update_call(call_id, cwd=target_cwd)
+            _check_cancelled(cancel_event)
             self.telemetry.finish_call(
                 call_id,
                 status="completed",
@@ -1220,12 +1447,14 @@ class CodexAppServerClient:
             )
             return res
         except Exception as exc:
+            cancelled = isinstance(exc, TaskCancelledError) or (cancel_event is not None and cancel_event.is_set())
             self.telemetry.finish_call(
                 call_id,
-                status="failed",
+                status="cancelled" if cancelled else "failed",
                 duration_ms=int((time.monotonic() - t0) * 1000),
                 error=str(exc),
             )
+            _check_cancelled(cancel_event)
             raise
 
     def run_task(
@@ -1241,6 +1470,7 @@ class CodexAppServerClient:
         progress_cb: Any = None,
         _telemetry_tool: str = "codex_run_task",
         _job_id: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
@@ -1264,7 +1494,8 @@ class CodexAppServerClient:
                 progress_cb(tid, turn_id, m, e, st, note)
 
         try:
-            with self._thread_turn_lock(thread_id):
+            with (self._workspace_lock(cwd, sandbox == "workspace-write", cancel_event),
+                  self._thread_turn_lock(thread_id, cancel_event)):
                 before_map = get_git_status_map(cwd)
                 result = self._execute_turn(
                     prompt=prompt,
@@ -1275,9 +1506,14 @@ class CodexAppServerClient:
                     thread_id=thread_id,
                     timeout_sec=timeout_sec,
                     progress_cb=_combined_progress,
+                    cancel_event=cancel_event,
+                    cwd_explicit=True,
                     milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
                 )
                 result.update(compute_git_delta(cwd, before_map))
+            if _job_id:
+                self._finish_job(_job_id, result=result)
+            _check_cancelled(cancel_event)
             self.telemetry.finish_call(
                 call_id,
                 status="completed",
@@ -1294,12 +1530,16 @@ class CodexAppServerClient:
             )
             return result
         except Exception as exc:
+            if _job_id:
+                self._finish_job(_job_id, error=exc)
+            cancelled = isinstance(exc, TaskCancelledError) or (cancel_event is not None and cancel_event.is_set())
             self.telemetry.finish_call(
                 call_id,
-                status="failed",
+                status="cancelled" if cancelled else "failed",
                 duration_ms=int((time.monotonic() - t0) * 1000),
                 error=str(exc),
             )
+            _check_cancelled(cancel_event)
             raise
 
     def start_task(
@@ -1322,6 +1562,7 @@ class CodexAppServerClient:
         expected_model = model or defaults.get("default_model")
         expected_effort = reasoning_effort or defaults.get("default_reasoning_effort")
         job_id = uuid.uuid4().hex[:10]
+        cancel_event = threading.Event()
 
         job = {
             "job_id": job_id,
@@ -1333,17 +1574,17 @@ class CodexAppServerClient:
             "thread_id": thread_id,
             "turn_id": None,
             "started_at": time.monotonic(),
+            "finished_at": None,
+            "cancel_event": cancel_event,
             "progress_note": "starting",
             "result": None,
             "error": None,
         }
-        with self._state_lock:
-            self._jobs[job_id] = job
 
         def _on_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
             with self._state_lock:
                 j = self._jobs.get(job_id)
-                if not j:
+                if not j or j["status"] != "running":
                     return
                 j["thread_id"] = tid
                 if turn_id:
@@ -1357,7 +1598,7 @@ class CodexAppServerClient:
 
         def _worker() -> None:
             try:
-                res = self.run_task(
+                self.run_task(
                     prompt=prompt,
                     cwd=cwd,
                     model=model,
@@ -1368,24 +1609,27 @@ class CodexAppServerClient:
                     progress_cb=_on_progress,
                     _telemetry_tool="codex_start_task",
                     _job_id=job_id,
+                    cancel_event=cancel_event,
                 )
-                with self._state_lock:
-                    j = self._jobs.get(job_id)
-                    if j and j["status"] != "cancelled":
-                        j["status"] = "completed"
-                        j["model"] = res.get("model")
-                        j["reasoning_effort"] = res.get("reasoning_effort")
-                        j["thread_id"] = res.get("thread_id")
-                        j["turn_id"] = res.get("turn_id")
-                        j["result"] = res
             except Exception as exc:
+                self._finish_job(job_id, error=exc)
+            finally:
                 with self._state_lock:
-                    j = self._jobs.get(job_id)
-                    if j and j["status"] != "cancelled":
-                        j["status"] = "failed"
-                        j["error"] = str(exc)
+                    self._workers.discard(threading.current_thread())
 
-        threading.Thread(target=_worker, daemon=True).start()
+        worker = threading.Thread(target=_worker, daemon=True)
+        with self._state_lock:
+            if self._stopping:
+                raise TaskCancelledError("Client is shutting down.")
+            self._jobs[job_id] = job
+            self._workers.add(worker)
+            try:
+                worker.start()
+            except RuntimeError:
+                self._jobs.pop(job_id)
+                self._workers.discard(worker)
+                raise
+            self._trim_jobs_locked()
         return {
             "job_id": job_id,
             "status": "running",
@@ -1396,27 +1640,67 @@ class CodexAppServerClient:
             "cwd": cwd,
         }
 
+    def _finish_job(self, job_id: str, *, result: dict[str, Any] | None = None, error: Exception | None = None) -> None:
+        with self._state_lock:
+            job = self._jobs.get(job_id)
+            if not job or job["status"] != "running":
+                return
+            job["finished_at"] = time.monotonic()
+            if result is not None:
+                job.update(status="completed", result=result)
+                for key in ("model", "reasoning_effort", "thread_id", "turn_id"):
+                    job[key] = result.get(key)
+            elif isinstance(error, TaskCancelledError):
+                self._cancel_job_locked(job)
+            else:
+                job.update(status="failed", error=str(error))
+            self._trim_jobs_locked()
+
+    def _trim_jobs_locked(self) -> None:
+        if len(self._jobs) > 200:
+            for key, job in list(self._jobs.items()):
+                if job["status"] != "running":
+                    del self._jobs[key]
+                    if len(self._jobs) <= 200:
+                        break
+
+    @staticmethod
+    def _job_snapshot(job: dict[str, Any]) -> dict[str, Any]:
+        snapshot = dict(job)
+        snapshot.pop("cancel_event")
+        end = snapshot.pop("finished_at") or time.monotonic()
+        snapshot["elapsed_ms"] = int((end - snapshot.pop("started_at")) * 1000)
+        return snapshot
+
     def task_status(self, job_id: str) -> dict[str, Any]:
         with self._state_lock:
             job = self._jobs.get(job_id)
             if not job:
                 raise ValueError(f"Unknown job_id: {job_id}")
-            snapshot = dict(job)
-        snapshot["elapsed_ms"] = int((time.monotonic() - snapshot.pop("started_at")) * 1000)
-        return snapshot
+            return self._job_snapshot(job)
+
+    def _cancel_job_locked(self, job: dict[str, Any]) -> None:
+        job.update(status="cancelled", finished_at=time.monotonic(), progress_note="cancelled")
+        self._wake_cancelled_locked(job["cancel_event"])
 
     def cancel_task(self, job_id: str) -> dict[str, Any]:
         with self._state_lock:
             job = self._jobs.get(job_id)
             if not job:
                 raise ValueError(f"Unknown job_id: {job_id}")
-            tid = job.get("thread_id")
-            turn_id = job.get("turn_id")
-            if job["status"] == "running":
-                job["status"] = "cancelled"
-        if tid and turn_id:
+            if job["status"] != "running":
+                return self._job_snapshot(job)
+            self._cancel_job_locked(job)
+            snapshot = self._job_snapshot(job)
+            self._trim_jobs_locked()
+            event = job["cancel_event"]
+            tid, turn_id = job["thread_id"], job["turn_id"]
+            send = tid and turn_id and event not in self._interrupting
+            if send and event in self._cancel_queues:
+                self._interrupting.add(event)
+        if send:
             self._try_interrupt(tid, turn_id)
-        return self.task_status(job_id)
+        return snapshot
 
     def manage_threads(self, action: str, thread_id: str | None = None) -> dict[str, Any]:
         if action == "list":
@@ -1429,8 +1713,6 @@ class CodexAppServerClient:
                 raise ValueError("thread_id is required when action is 'close'.")
             with self._state_lock:
                 removed = self._threads.pop(thread_id, None)
-                if thread_id not in self._thread_lock_users:
-                    self._thread_locks.pop(thread_id, None)
             return {
                 "action": "close",
                 "thread_id": thread_id,
@@ -1442,7 +1724,7 @@ class CodexAppServerClient:
                 self._terminate_proc_locked()
                 with self._state_lock:
                     cleared = len(self._threads)
-                    self._clear_threads_locked()
+                    self._threads.clear()
             return {"action": "reset", "cleared_threads": cleared}
 
         raise ValueError("action must be one of: 'list', 'close', 'reset'.")

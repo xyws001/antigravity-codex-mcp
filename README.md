@@ -194,6 +194,8 @@ UI 资源：
 | `CODEX_BIN` | 自动探测 | 显式指定 `codex.exe`（或 `codex`）可执行文件路径 |
 | `CODEX_ALLOW_API_KEY` | 未开启 | 设为 `1` / `true` 时保留 `OPENAI_API_KEY` / `CODEX_API_KEY` 走 API Key 计费，不再强制校验 ChatGPT 订阅登录态 |
 | `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | 自定义调用遥测历史文件路径 |
+| `CODEX_TELEMETRY_ENABLED` | 开启 | 设为 `0`、`false` 或 `off` 可停止写入遥测历史，仍可查看进行中的调用。取值忽略大小写。 |
+| `CODEX_TELEMETRY_REDACT` | 关闭 | 设为 `1`、`true` 或 `on` 可隐藏遥测中的提示词、回复、进度文本、错误、工作目录及文件路径，保留耗时、模型和 Token 等统计。取值忽略大小写，已有历史文件不会被追溯改写。 |
 
 ---
 

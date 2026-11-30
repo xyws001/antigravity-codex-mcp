@@ -60,7 +60,7 @@ def main() -> None:
 
             list_resp = send_rpc(proc, 2, "tools/list", {})
             tools = [t["name"] for t in list_resp["result"]["tools"]]
-            assert len(tools) == 10, f"Expected 10 tools, got {tools}"
+            assert len(tools) == 12, f"Expected 12 tools, got {tools}"
             print("tools/list OK:", tools)
 
             res_list = send_rpc(proc, 3, "resources/list", {})

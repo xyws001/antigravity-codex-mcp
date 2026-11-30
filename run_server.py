@@ -9,7 +9,7 @@ import sys
 import threading
 from typing import Any
 
-from codex_client import CodexAppServerClient
+from codex_client import CodexAppServerClient, TaskCancelledError
 
 
 SERVER_INFO = {"name": "codex-mcp", "version": "1.2.0"}
@@ -274,6 +274,9 @@ for public_name, app_name in (("codex_list_models", "codex_app_models"), ("codex
 
 
 _STDOUT_LOCK = threading.Lock()
+_REQUEST_LOCK = threading.Lock()
+_active_requests: dict[Any, threading.Event] = {}
+_TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
 
 
 def _write_stdout(message: dict[str, Any]) -> None:
@@ -339,7 +342,30 @@ def _read_ui_resource(uri: str) -> str:
     return target.read_text(encoding="utf-8")
 
 
-def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any],
+               cancel_event: threading.Event | None = None) -> dict[str, Any]:
+    schema = _TOOL_SCHEMAS.get(name)
+    if schema is None:
+        raise LookupError(f"Unknown tool: {name}")
+    for key in schema.get("required", []):
+        if not isinstance(args.get(key), str) or not args[key].strip():
+            raise ValueError(f"{key} must be a non-empty string.")
+    for key, value in args.items():
+        field = schema["properties"].get(key)
+        if field is None:
+            raise ValueError(f"Unknown argument: {key}")
+        if value is None and key in {"reasoning_effort", "model", "thread_id"}:
+            continue
+        if field["type"] == "string":
+            if not isinstance(value, str) or ("enum" in field and value not in field["enum"]):
+                raise ValueError(f"Invalid {key}.")
+        else:
+            numeric_type = int if field["type"] == "integer" else (int, float)
+            if (isinstance(value, bool) or not isinstance(value, numeric_type)
+                    or not field["minimum"] <= value <= field["maximum"]):
+                raise ValueError(f"{key} must be in the range {field['minimum']}..{field['maximum']}.")
+    if cancel_event is not None and cancel_event.is_set():
+        raise TaskCancelledError("Request cancelled.")
     if name in {"codex_list_models", "codex_app_models"}:
         return client.list_models()
     if name == "codex_ask":
@@ -350,6 +376,7 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             thread_id=args.get("thread_id"),
             cwd=args.get("cwd"),
             timeout_sec=args.get("timeout_sec", 180.0),
+            cancel_event=cancel_event,
         )
     if name == "codex_run_task":
         return client.run_task(
@@ -360,6 +387,7 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             sandbox=args.get("sandbox", "workspace-write"),
             thread_id=args.get("thread_id"),
             timeout_sec=args.get("timeout_sec", 300.0),
+            cancel_event=cancel_event,
         )
     if name == "codex_start_task":
         return client.start_task(
@@ -381,13 +409,14 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             thread_id=args.get("thread_id"),
         )
     if name in {"codex_open_monitor", "codex_get_telemetry"}:
-        return client.get_telemetry(limit=int(args.get("limit") or 60))
+        return client.get_telemetry(limit=args.get("limit", 60))
     if name == "codex_clear_telemetry":
         return client.clear_telemetry()
     raise LookupError(f"Unknown tool: {name}")
 
 
-def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dict[str, Any]:
+def handle_message(client: CodexAppServerClient, message: dict[str, Any],
+                   cancel_event: threading.Event | None = None) -> dict[str, Any]:
     method = message.get("method")
     params = message.get("params") or {}
 
@@ -420,11 +449,11 @@ def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dic
         }
     if method == "tools/call":
         name = params.get("name")
-        args = params.get("arguments") or {}
+        args = params.get("arguments", {})
         if not isinstance(name, str) or not isinstance(args, dict):
             raise ValueError("Invalid tools/call parameters.")
         try:
-            data = _call_tool(client, name, args)
+            data = _call_tool(client, name, args, cancel_event)
             return {
                 "content": [{"type": "text", "text": _format_tool_output(name, data)}],
                 "structuredContent": _bound_structured_content(data),
@@ -435,16 +464,22 @@ def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dic
     raise LookupError(f"Unknown MCP method: {method}")
 
 
-def _dispatch_request(client: CodexAppServerClient, message: dict[str, Any]) -> None:
+def _dispatch_request(client: CodexAppServerClient, message: dict[str, Any],
+                      cancel_event: threading.Event | None = None) -> None:
     reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
     try:
-        reply["result"] = handle_message(client, message)
+        reply["result"] = handle_message(client, message, cancel_event)
     except LookupError as exc:
         reply["error"] = {"code": -32601, "message": str(exc)}
     except ValueError as exc:
         reply["error"] = {"code": -32602, "message": str(exc)}
     except Exception as exc:
         reply["error"] = {"code": -32603, "message": f"CodexMCP internal error: {exc}"}
+    finally:
+        if cancel_event is not None:
+            with _REQUEST_LOCK:
+                if _active_requests.get(message["id"]) is cancel_event:
+                    del _active_requests[message["id"]]
     _write_stdout(reply)
 
 
@@ -455,31 +490,69 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-worker") as pool:
-        for raw_line in sys.stdin.buffer:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                message = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                _write_stdout(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": "Invalid JSON."},
-                    }
-                )
-                continue
-
-            if not isinstance(message, dict) or "id" not in message:
-                continue
-
-            if message.get("method") == "tools/call":
-                pool.submit(_dispatch_request, client, message)
-            else:
-                _dispatch_request(client, message)
+    with (ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-turn") as turn_pool,
+          ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-ctrl") as ctrl_pool):
+        try:
+            _serve(client, turn_pool, ctrl_pool)
+        finally:
+            with _REQUEST_LOCK:
+                events = list(_active_requests.values())
+            for event in events:
+                event.set()
+                client.cancel_active_turn(event)
+            client.shutdown()
     return 0
+
+
+def _serve(client: CodexAppServerClient, turn_pool: ThreadPoolExecutor, ctrl_pool: ThreadPoolExecutor) -> None:
+    for raw_line in sys.stdin.buffer:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            _write_stdout(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Invalid JSON."},
+                }
+            )
+            continue
+
+        if not isinstance(message, dict):
+            continue
+        params = message.get("params") or {}
+        if "id" not in message:
+            if message.get("method") == "notifications/cancelled" and isinstance(params, dict):
+                request_id = params.get("requestId")
+                if type(request_id) in (int, str):
+                    with _REQUEST_LOCK:
+                        event = _active_requests.get(request_id)
+                    if event is not None:
+                        event.set()
+                        client.cancel_active_turn(event)
+            continue
+        if message.get("method") == "tools/call":
+            request_id = message["id"]
+            if type(request_id) not in (int, str) or not isinstance(params, dict):
+                _write_stdout({"jsonrpc": "2.0", "id": None,
+                               "error": {"code": -32600, "message": "Invalid request."}})
+                continue
+            event = threading.Event()
+            with _REQUEST_LOCK:
+                duplicate = request_id in _active_requests
+                if not duplicate:
+                    _active_requests[request_id] = event
+            if duplicate:
+                _write_stdout({"jsonrpc": "2.0", "id": request_id,
+                               "error": {"code": -32600, "message": "Request id is already in use."}})
+                continue
+            pool = turn_pool if params.get("name") in ("codex_ask", "codex_run_task") else ctrl_pool
+            pool.submit(_dispatch_request, client, message, event)
+        else:
+            _dispatch_request(client, message)
 
 
 if __name__ == "__main__":
